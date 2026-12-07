@@ -88,7 +88,6 @@ jobs:
               const fps = comp.fps || 30;
               const durationSec = (totalFrames / fps).toFixed(3);
 
-              // Broadcast Voiceover EQ + Auto-Ducking BGM
               const tl = JSON.parse(fs.readFileSync("/tmp/work/src/timeline.json", "utf-8"));
               const pub = "/tmp/work/public";
               const voice = `${pub}/${tl.voiceoverRelPath}`;
@@ -245,7 +244,7 @@ jobs:
       - name: Stitch MP4 (Zero Re-Encode) & Upload to Release
         env:
           GH_TOKEN: ${{ github.token }}
-      run: |
+        run: |
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           AUDIO_FILE=$(find /tmp/prepared -name "full_audio.aac" | head -n 1)
           echo "Using audio: $AUDIO_FILE"
