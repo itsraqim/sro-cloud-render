@@ -1,0 +1,252 @@
+name: SRO Parallel Remotion Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_tag:
+        description: "Release tag holding render_bundle.tar.gz"
+        required: true
+        type: string
+      workers:
+        description: "Number of parallel chunks (max 20)"
+        required: false
+        default: "20"
+        type: string
+      max_frames:
+        description: "0 for full video, or e.g. 300 for test"
+        required: false
+        default: "0"
+        type: string
+      output_name:
+        description: "Final MP4 filename"
+        required: false
+        default: "base_github_full.mp4"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      chunks: ${{ steps.prep.outputs.chunks }}
+      total_frames: ${{ steps.prep.outputs.total_frames }}
+    steps:
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore Remotion & Chromium Cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/work/node_modules
+          key: remotion-v7-linux-${{ runner.os }}
+          restore-keys: |
+            remotion-v7-linux-
+
+      - name: Download & Extract Project Bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/work
+          gh release download "${{ inputs.job_tag }}" -p "render_bundle.tar.gz" -D /tmp
+          tar -xzf /tmp/render_bundle.tar.gz -C /tmp/work
+
+      - name: Install Dependencies & Ensure Browser (Cached)
+        working-directory: /tmp/work
+        run: |
+          if [ ! -d "/tmp/work/node_modules/@remotion" ]; then
+            npm install --no-audit --no-fund
+          fi
+          npx remotion browser ensure
+
+      - name: Bundle Remotion, Mix Broadcast Audio & Build Chunk Matrix
+        id: prep
+        working-directory: /tmp/work
+        run: |
+          mkdir -p /tmp/prepared
+          npx remotion bundle src/remotion/index.ts --out-dir=/tmp/prepared/bundle
+
+          node -e '
+            const fs = require("fs");
+            const { execFileSync } = require("child_process");
+            const { selectComposition } = require("@remotion/renderer");
+
+            (async () => {
+              const props = JSON.parse(fs.readFileSync("/tmp/work/render_props.json", "utf-8"));
+              const comp = await selectComposition({
+                serveUrl: "/tmp/prepared/bundle",
+                id: "StoryVideo",
+                inputProps: props,
+              });
+
+              const maxF = Number("${{ inputs.max_frames }}") || 0;
+              const totalFrames = maxF > 0 ? Math.min(comp.durationInFrames, maxF) : comp.durationInFrames;
+              const fps = comp.fps || 30;
+              const durationSec = (totalFrames / fps).toFixed(3);
+
+              // Broadcast Voiceover EQ + Auto-Ducking BGM (same as V7.1 Modal)
+              const tl = JSON.parse(fs.readFileSync("/tmp/work/src/timeline.json", "utf-8"));
+              const pub = "/tmp/work/public";
+              const voice = `${pub}/${tl.voiceoverRelPath}`;
+              const sfx = tl.sfxTrackRelPath ? `${pub}/${tl.sfxTrackRelPath}` : "";
+              const bgm = tl.bgMusicRelPath ? `${pub}/${tl.bgMusicRelPath}` : "";
+
+              const hasSfx = Boolean(tl.hasSfxTrack && sfx && fs.existsSync(sfx));
+              const hasBgm = Boolean(tl.hasBgMusic && bgm && fs.existsSync(bgm));
+
+              const inputs = ["-i", voice];
+              const fc = [
+                "[0:a]highpass=f=80,equalizer=f=3200:t=q:w=1.2:g=2.5,acompressor=threshold=-18dB:ratio=3:attack=5:release=60,alimiter=limit=0.95[vo_clean]"
+              ];
+
+              let mixInputs = [];
+              let idx = 1;
+
+              if (hasBgm) {
+                fc.push("[vo_clean]asplit=2[vo_main][vo_sc]");
+                mixInputs.push("[vo_main]");
+                inputs.push("-stream_loop", "-1", "-i", bgm);
+                fc.push(`[${idx}:a]volume=0.14[bgm_raw]`);
+                fc.push("[bgm_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350[bgm_duck]");
+                mixInputs.push("[bgm_duck]");
+                idx++;
+              } else {
+                mixInputs.push("[vo_clean]");
+              }
+
+              if (hasSfx) {
+                inputs.push("-i", sfx);
+                fc.push(`[${idx}:a]volume=0.85[sfx_adj]`);
+                mixInputs.push("[sfx_adj]");
+                idx++;
+              }
+
+              if (mixInputs.length === 1) {
+                fc.push(`${mixInputs[0]}anull[aout]`);
+              } else {
+                fc.push(`${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=first:normalize=0[aout]`);
+              }
+
+              execFileSync("ffmpeg", [
+                "-y", ...inputs,
+                "-filter_complex", fc.join(";"),
+                "-map", "[aout]",
+                "-t", durationSec,
+                "-c:a", "aac", "-b:a", "192k",
+                "/tmp/prepared/full_audio.aac"
+              ], { stdio: "inherit" });
+
+              const workers = Math.max(1, Math.min(20, Number("${{ inputs.workers }}") || 20));
+              const chunkSize = Math.ceil(totalFrames / workers);
+              const chunks = [];
+              let cIdx = 0;
+              for (let s = 0; s < totalFrames; s += chunkSize) {
+                const e = Math.min(totalFrames - 1, s + chunkSize - 1);
+                chunks.push({ idx: String(cIdx).padStart(4, "0"), start: s, end: e });
+                cIdx++;
+              }
+
+              fs.copyFileSync("/tmp/work/render_props.json", "/tmp/prepared/render_props.json");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_frames=${totalFrames}\n`);
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `chunks=${JSON.stringify(chunks)}\n`);
+              console.log(`Prepared ${totalFrames} frames across ${chunks.length} parallel chunks.`);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          '
+
+          tar -czf /tmp/prepared_bundle.tar.gz -C /tmp/prepared bundle render_props.json
+
+      - name: Upload Prepared Bundle & Audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-job
+          path: |
+            /tmp/prepared_bundle.tar.gz
+            /tmp/prepared/full_audio.aac
+          retention-days: 1
+
+  render_chunk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJson(needs.prepare.outputs.chunks) }}
+    steps:
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore Remotion & Chromium Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/work/node_modules
+          key: remotion-v7-linux-${{ runner.os }}
+          restore-keys: |
+            remotion-v7-linux-
+
+      - name: Download Prepared Bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-job
+          path: /tmp/prepared
+
+      - name: Render Chunk ${{ matrix.chunk.idx }}
+        run: |
+          mkdir -p /tmp/work /tmp/bundle_run
+          tar -xzf /tmp/prepared/prepared_bundle.tar.gz -C /tmp/bundle_run
+          if [ ! -d "/tmp/work/node_modules/@remotion" ]; then
+            cd /tmp/work && npm init -y >/dev/null 2>&1 && npm install remotion @remotion/cli @remotion/renderer --no-audit --no-fund
+            npx remotion browser ensure
+          fi
+          cd /tmp/work
+          npx remotion render /tmp/bundle_run/bundle StoryVideo "/tmp/chunk_${{ matrix.chunk.idx }}.mp4" \
+            --frames="${{ matrix.chunk.start }}-${{ matrix.chunk.end }}" \
+            --muted \
+            --codec=h264 \
+            --gl=swangle \
+            --concurrency=4 \
+            --image-format=jpeg \
+            --jpeg-quality=90 \
+            --crf=18 \
+            --x264-preset=veryfast \
+            --props=/tmp/bundle_run/render_props.json \
+            --overwrite
+
+      - name: Upload Chunk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk.idx }}
+          path: /tmp/chunk_${{ matrix.chunk.idx }}.mp4
+          retention-days: 1
+
+  stitch:
+    needs: [prepare, render_chunk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Audio
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-job
+          path: /tmp/prepared
+
+      - name: Download All Rendered Chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          merge-multiple: true
+          path: /tmp/chunks
+
+      - name: Stitch MP4 (Zero Re-Encode) & Upload to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -1 /tmp/chunks/chunk_*.mp4 | sort | awk '{print "file \x27" $0 "\x27"}' > /tmp/concat_list.txt
+          cat /tmp/concat_list.txt
+          ffmpeg -y -f concat -safe 0 -i /tmp/concat_list.txt -i /tmp/prepared/full_audio.aac \
+            -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -movflags +faststart "/tmp/${{ inputs.output_name }}"
+          gh release upload "${{ inputs.job_tag }}" "/tmp/${{ inputs.output_name }}" --clobber
