@@ -245,10 +245,12 @@ jobs:
       - name: Stitch MP4 (Zero Re-Encode) & Upload to Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+      run: |
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          AUDIO_FILE=$(find /tmp/prepared -name "full_audio.aac" | head -n 1)
+          echo "Using audio: $AUDIO_FILE"
           ls -1 /tmp/chunks/chunk_*.mp4 | sort | awk -v q="'" '{print "file " q $0 q}' > /tmp/concat_list.txt
           cat /tmp/concat_list.txt
-          ffmpeg -y -f concat -safe 0 -i /tmp/concat_list.txt -i /tmp/prepared/full_audio.aac \
+          ffmpeg -y -f concat -safe 0 -i /tmp/concat_list.txt -i "$AUDIO_FILE" \
             -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -movflags +faststart "/tmp/${{ inputs.output_name }}"
           gh release upload "${{ inputs.job_tag }}" "/tmp/${{ inputs.output_name }}" -R "${{ github.repository }}" --clobber
