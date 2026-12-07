@@ -66,6 +66,7 @@ jobs:
         id: prep
         working-directory: /tmp/work
         run: |
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           mkdir -p /tmp/prepared
           npx remotion bundle src/remotion/index.ts --out-dir=/tmp/prepared/bundle
 
@@ -245,6 +246,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           ls -1 /tmp/chunks/chunk_*.mp4 | sort | awk -v q="'" '{print "file " q $0 q}' > /tmp/concat_list.txt
           cat /tmp/concat_list.txt
           ffmpeg -y -f concat -safe 0 -i /tmp/concat_list.txt -i /tmp/prepared/full_audio.aac \
